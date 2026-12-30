@@ -71,9 +71,9 @@ class Bridge:
         self.current = self.channels[0][0]
         self.joined = set()
         self.writer = None
-        self.outbox = deque(maxlen=2000)      # (канал или None, готовый HTML)
+        self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML)
         self.wake = asyncio.Event()
-        self.origins = OrderedDict()          # id сообщения Telegram -> канал
+        self.origins = OrderedDict()          # id сообщения Telegram -> (канал, ник)
         self.irc_lock = asyncio.Lock()
         self.reported_down = False
 
@@ -94,8 +94,8 @@ class Bridge:
         return await asyncio.get_running_loop().run_in_executor(
             None, self._call, method, params, http_timeout)
 
-    def to_telegram(self, channel, text):
-        self.outbox.append((channel, text))
+    def to_telegram(self, source, text):
+        self.outbox.append((source, text))
         self.wake.set()
 
     async def telegram_sender(self):
@@ -108,15 +108,16 @@ class Bridge:
             if not self.owner:
                 self.outbox.clear()
                 continue
-            channel, text = self.outbox.popleft()
-            while self.outbox and self.outbox[0][0] == channel \
+            # склеиваем только подряд идущее от одного автора, чтобы реплай знал, кого тегать
+            source, text = self.outbox.popleft()
+            while self.outbox and self.outbox[0][0] == source \
                     and len(text) + len(self.outbox[0][1]) < 3500:
                 text += "\n" + self.outbox.popleft()[1]
-            if channel:
-                text = "📻 <i>%s</i>\n%s" % (html.escape(self.labels[channel]), text)
-            await self.deliver(channel, text)
+            if source:
+                text = "📻 <i>%s</i>\n%s" % (html.escape(self.labels[source[0]]), text)
+            await self.deliver(source, text)
 
-    async def deliver(self, channel, text):
+    async def deliver(self, source, text):
         delay = 2
         while True:
             try:
@@ -125,8 +126,8 @@ class Bridge:
             except (OSError, ValueError) as e:
                 r = {"ok": False, "error_code": 500, "description": type(e).__name__}
             if r.get("ok"):
-                if channel:
-                    self.origins[r["result"]["message_id"]] = channel
+                if source:
+                    self.origins[r["result"]["message_id"]] = source
                     if len(self.origins) > 5000:
                         self.origins.popitem(last=False)
                 return
@@ -179,7 +180,7 @@ class Bridge:
             for i, (name, _, label) in enumerate(self.channels, 1):
                 rows.append("/%d %s %s%s" % (i, "🟢" if name.lower() in self.joined else "🔴", label,
                                              "  ← пишем сюда" if name == self.current else ""))
-            rows.append("Ответ на сообщение уходит в его канал.")
+            rows.append("Ответ на сообщение уходит в его канал с @ником автора.")
             rows.append("/nick НовыйНик - сменить ник")
             return say("\n".join(rows))
         if command == "/nick":
@@ -197,7 +198,10 @@ class Bridge:
             return
         if text.startswith("/"):
             return say("Не знаю такой команды. Есть /status, /nick и /1, /2…")
-        target = self.origins.get(msg.get("reply_to_message", {}).get("message_id"), self.current)
+        target, author = self.origins.get(msg.get("reply_to_message", {}).get("message_id"),
+                                          (self.current, None))
+        if author:
+            text = "@%s %s" % (author, text.lstrip())
         if target.lower() not in self.joined:
             return say("⚠️ Не отправлено: нет связи с каналом " + self.labels[target.lower()])
         try:
@@ -322,7 +326,7 @@ class Bridge:
             text = FORMATTING.sub("", text).strip()
             if text:
                 form = "* <b>%s</b> %s" if action else "<b>%s</b>: %s"
-                self.to_telegram(args[0].lower(), form % (html.escape(nick), html.escape(text)))
+                self.to_telegram((args[0].lower(), nick), form % (html.escape(nick), html.escape(text)))
 
     async def run(self):
         await asyncio.gather(self.telegram_sender(), self.telegram_reader(), self.irc_loop())

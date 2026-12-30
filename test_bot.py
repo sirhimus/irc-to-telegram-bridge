@@ -68,7 +68,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.tg("обычное\r\nQUIT")
         self.tg("/2"); self.tg("в кооп")
         await self.until(lambda: "PRIVMSG #a_co-op :в кооп" in self.irc)
-        self.assertIn("PRIVMSG #a_co-op :ответ", self.irc)
+        self.assertIn("PRIVMSG #a_co-op :@Петя ответ", self.irc)
         self.assertIn("PRIVMSG #a :обычное", self.irc); self.assertNotIn("QUIT", self.irc)
         self.assertFalse([x for x in self.irc if "чужой" in x])
 
@@ -76,6 +76,16 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.conns[0].close()
         await self.until(lambda: len(self.conns) == 2 and len(self.b.joined) == 2)
         await self.until(lambda: self.got("🔴") and len(self.got("🟢")) >= 1)
+
+    async def test_one_author_per_message(self):
+        self.conns[0].write(":Cromch!u@h PRIVMSG #a :раз\r\n:Cromch!u@h PRIVMSG #a :два\r\n:Оля!u@h PRIVMSG #a :три\r\n".encode())
+        await self.until(lambda: self.got("три"))
+        self.assertEqual(self.got("раз"), self.got("два"))
+        self.assertNotEqual(self.got("два"), self.got("три"))
+        self.tg("привет", reply_to_message={"message_id": self.got("раз")[0]})
+        self.tg("ку", reply_to_message={"message_id": self.got("три")[0]})
+        await self.until(lambda: "PRIVMSG #a :@Оля ку" in self.irc)
+        self.assertIn("PRIVMSG #a :@Cromch привет", self.irc)
 
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
