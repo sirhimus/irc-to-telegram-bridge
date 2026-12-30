@@ -1,0 +1,318 @@
+"""Личный мост IRC <-> Telegram. Только стандартная библиотека Python 3.9+."""
+import asyncio
+import base64
+import html
+import json
+import logging
+import os
+import re
+import ssl
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict, deque
+
+log = logging.getLogger("bridge")
+FORMATTING = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6})?|[\x00-\x02\x05-\x1f\x7f]")
+JOIN_ERRORS = {"403", "405", "471", "473", "474", "475", "476", "477", "489"}
+
+
+def parse_channels(raw):
+    """'#a|ключ|Имя, #b' -> список (канал, ключ, подпись)."""
+    result = []
+    for item in filter(None, (x.strip() for x in raw.split(","))):
+        name, key, label = ([p.strip() for p in item.split("|")] + ["", ""])[:3]
+        result.append((name, key, label or name))
+    return result
+
+
+def parse_line(line):
+    if line.startswith("@"):
+        line = line.partition(" ")[2]
+    prefix = ""
+    if line.startswith(":"):
+        prefix, _, line = line[1:].partition(" ")
+    head, sep, tail = line.partition(" :")
+    parts = head.split()
+    if sep:
+        parts.append(tail)
+    return prefix.split("!")[0], (parts[0].upper() if parts else ""), parts[1:]
+
+
+def split_text(text, limit=380):
+    """Режет текст на куски не длиннее limit байт (лимит строки IRC - 512)."""
+    for line in text.splitlines():
+        line = FORMATTING.sub("", line).strip()
+        while line:
+            chunk = line.encode()[:limit].decode(errors="ignore")
+            if len(chunk) < len(line) and " " in chunk:
+                chunk = chunk.rsplit(" ", 1)[0] or chunk
+            yield chunk
+            line = line[len(chunk):].strip()
+
+
+class Bridge:
+    def __init__(self, env):
+        self.host = env.get("IRC_HOST", "nexus.hybridirc.com")
+        self.port = int(env.get("IRC_PORT", "6697"))
+        self.tls = env.get("IRC_TLS", "1") != "0"
+        self.nick = self.base_nick = env.get("IRC_NICK", "aradod")
+        self.password = env.get("IRC_SASL_PASSWORD", "")
+        self.channels = parse_channels(env["IRC_CHANNELS"])
+        if not self.channels:
+            raise ValueError("IRC_CHANNELS is empty")
+        self.labels = {n.lower(): label for n, _, label in self.channels}
+        self.owner = int(env.get("TELEGRAM_OWNER_ID") or 0)
+        self.api = "%s/bot%s/" % (env.get("TELEGRAM_API", "https://api.telegram.org"),
+                                  env["TELEGRAM_TOKEN"].strip())
+        self.current = self.channels[0][0]
+        self.joined = set()
+        self.writer = None
+        self.outbox = deque(maxlen=2000)      # (канал или None, готовый HTML)
+        self.wake = asyncio.Event()
+        self.origins = OrderedDict()          # id сообщения Telegram -> канал
+        self.irc_lock = asyncio.Lock()
+        self.reported_down = False
+
+    # ---------- Telegram ----------
+    def _call(self, method, params, timeout):
+        req = urllib.request.Request(self.api + method, json.dumps(params).encode(),
+                                     {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                return json.load(e)
+            except ValueError:
+                return {"ok": False, "error_code": e.code}
+
+    async def call(self, method, http_timeout=30, **params):
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self._call, method, params, http_timeout)
+
+    def to_telegram(self, channel, text):
+        self.outbox.append((channel, text))
+        self.wake.set()
+
+    async def telegram_sender(self):
+        while True:
+            await self.wake.wait()
+            await asyncio.sleep(1)            # собираем пачку, чтобы не упереться в лимиты
+            if not self.outbox:
+                self.wake.clear()
+                continue
+            if not self.owner:
+                self.outbox.clear()
+                continue
+            channel, text = self.outbox.popleft()
+            while self.outbox and self.outbox[0][0] == channel \
+                    and len(text) + len(self.outbox[0][1]) < 3500:
+                text += "\n" + self.outbox.popleft()[1]
+            if channel:
+                text = "📻 <i>%s</i>\n%s" % (html.escape(self.labels[channel]), text)
+            await self.deliver(channel, text)
+
+    async def deliver(self, channel, text):
+        delay = 2
+        while True:
+            try:
+                r = await self.call("sendMessage", chat_id=self.owner, text=text, parse_mode="HTML",
+                                    link_preview_options={"is_disabled": True})
+            except (OSError, ValueError) as e:
+                r = {"ok": False, "error_code": 500, "description": type(e).__name__}
+            if r.get("ok"):
+                if channel:
+                    self.origins[r["result"]["message_id"]] = channel
+                    if len(self.origins) > 5000:
+                        self.origins.popitem(last=False)
+                return
+            code = r.get("error_code", 500)
+            log.warning("Telegram: %s %s", code, r.get("description", ""))
+            if code != 429 and code < 500:
+                return
+            await asyncio.sleep(r.get("parameters", {}).get("retry_after", delay))
+            delay = min(delay * 2, 60)
+
+    async def telegram_reader(self):
+        offset = 0
+        while True:
+            try:
+                r = await self.call("getUpdates", http_timeout=70, offset=offset,
+                                    timeout=50, allowed_updates=["message"])
+            except (OSError, ValueError) as e:
+                r = {"ok": False, "description": type(e).__name__}
+            if not r.get("ok"):
+                log.warning("getUpdates: %s", r.get("description", r.get("error_code")))
+                await asyncio.sleep(5)
+                continue
+            for update in r["result"]:
+                offset = update["update_id"] + 1
+                try:
+                    await self.on_telegram(update.get("message") or {})
+                except Exception:
+                    log.exception("Ошибка обработки сообщения Telegram")
+
+    async def on_telegram(self, msg):
+        chat = msg.get("chat", {})
+        user = msg.get("from", {}).get("id")
+        if chat.get("type") != "private":
+            return
+        text = msg.get("text", "")
+        if user != self.owner:
+            if not self.owner and text.startswith(("/start", "/id")):
+                await self.call("sendMessage", chat_id=chat["id"],
+                                text="Ваш TELEGRAM_OWNER_ID: %s" % user)
+            return
+        say = lambda t: self.to_telegram(None, html.escape(t))
+        if not text:
+            return say("⚠️ Пересылаю только текст.")
+        command = text.split()[0].lower()
+        if command[1:].isdigit() and command[0] == "/" and 1 <= int(command[1:]) <= len(self.channels):
+            self.current = self.channels[int(command[1:]) - 1][0]
+            return say("Теперь пишем в: " + self.labels[self.current.lower()])
+        if command in ("/start", "/help", "/status"):
+            rows = ["Ник: %s" % self.nick]
+            for i, (name, _, label) in enumerate(self.channels, 1):
+                rows.append("/%d %s %s%s" % (i, "🟢" if name.lower() in self.joined else "🔴", label,
+                                             "  ← пишем сюда" if name == self.current else ""))
+            rows.append("Ответ на сообщение уходит в его канал.")
+            return say("\n".join(rows))
+        if text.startswith("/"):
+            return say("Не знаю такой команды. Есть /status и /1, /2…")
+        target = self.origins.get(msg.get("reply_to_message", {}).get("message_id"), self.current)
+        if target.lower() not in self.joined:
+            return say("⚠️ Не отправлено: нет связи с каналом " + self.labels[target.lower()])
+        try:
+            for chunk in split_text(text):
+                await self.send("PRIVMSG %s :%s" % (target, chunk))
+                await asyncio.sleep(0.7)      # защита от кика за флуд
+        except OSError:
+            say("⚠️ Связь оборвалась, сообщение могло не дойти.")
+
+    # ---------- IRC ----------
+    async def send(self, line):
+        async with self.irc_lock:
+            if not self.writer:
+                raise ConnectionError("IRC is offline")
+            self.writer.write((line + "\r\n").encode())
+            await self.writer.drain()
+
+    async def irc_loop(self):
+        delay = 5
+        while True:
+            started = time.monotonic()
+            try:
+                await self.irc_session()
+                reason = "сервер закрыл соединение"
+            except (OSError, asyncio.TimeoutError, ValueError, asyncio.LimitOverrunError) as e:
+                reason = str(e) or type(e).__name__
+            if self.writer:
+                self.writer.close()
+            self.writer = None
+            self.joined.clear()
+            log.warning("IRC отключён: %s", reason)
+            if not self.reported_down:
+                self.reported_down = True
+                self.to_telegram(None, "🔴 IRC отключён: %s. Переподключаюсь." % html.escape(reason))
+            if time.monotonic() - started > 300:
+                delay = 5
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
+
+    async def irc_session(self):
+        context = ssl.create_default_context() if self.tls else None
+        reader, self.writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port, ssl=context), 30)
+        self.nick = self.base_nick
+        if self.password:
+            await self.send("CAP REQ :sasl")
+        await self.send("NICK " + self.nick)
+        await self.send("USER %s 0 * :%s" % (self.base_nick, self.base_nick))
+        pinged = False
+        while True:
+            try:
+                raw = await asyncio.wait_for(reader.readline(), 120)
+            except asyncio.TimeoutError:
+                if pinged:
+                    raise
+                pinged = True
+                await self.send("PING :bridge")
+                continue
+            if not raw:
+                return
+            pinged = False
+            await self.on_irc(*parse_line(raw.decode(errors="replace").rstrip("\r\n")))
+
+    async def join(self, name, key):
+        await self.send(("JOIN %s %s" % (name, key)).strip())
+
+    async def on_irc(self, nick, cmd, args):
+        me = nick.lower() == self.nick.lower()
+        if cmd == "PING":
+            await self.send("PONG :" + (args[-1] if args else ""))
+        elif cmd == "CAP" and len(args) > 1:
+            await self.send("AUTHENTICATE PLAIN" if args[1] == "ACK" else "CAP END")
+        elif cmd == "AUTHENTICATE":
+            token = "\0%s\0%s" % (self.base_nick, self.password)
+            await self.send("AUTHENTICATE " + base64.b64encode(token.encode()).decode())
+        elif cmd in ("903", "904", "905", "906", "908"):
+            if cmd != "903":
+                self.to_telegram(None, "⚠️ IRC не принял пароль ника.")
+            await self.send("CAP END")
+        elif cmd == "433" and args[0] == "*":
+            self.nick += "_"
+            await self.send("NICK " + self.nick)
+        elif cmd == "432":
+            raise ValueError("сервер не принимает ник " + self.nick)
+        elif cmd == "001":
+            self.nick = args[0]
+            for name, key, _ in self.channels:
+                await self.join(name, key)
+        elif cmd == "NICK" and me:
+            self.nick = args[0]
+        elif cmd == "JOIN" and me:
+            channel = args[0].lower()
+            if channel in self.labels:
+                self.joined.add(channel)
+                log.info("Вошёл в %s как %s", channel, self.nick)
+                if len(self.joined) == len(self.labels):
+                    self.reported_down = False
+                    self.to_telegram(None, "🟢 На связи, ник: " + html.escape(self.nick))
+        elif cmd in JOIN_ERRORS or cmd == "404":
+            what = "Сообщение не принято" if cmd == "404" else "Не пускает в канал"
+            self.to_telegram(None, "⚠️ %s: %s" % (what, html.escape(" ".join(args[1:]))))
+        elif cmd == "KICK" and args[1].lower() == self.nick.lower():
+            channel = args[0].lower()
+            self.joined.discard(channel)
+            self.to_telegram(None, "⚠️ Кикнули из %s: %s. Сам обратно не захожу до перезапуска."
+                             % (html.escape(channel), html.escape(args[-1])))
+        elif cmd == "ERROR":
+            raise ConnectionError(" ".join(args))
+        elif cmd == "PRIVMSG" and len(args) > 1 and args[0].lower() in self.labels:
+            text, action = args[1], False
+            if text.startswith("\x01"):
+                if not text.startswith("\x01ACTION "):
+                    return
+                text, action = text[8:], True
+            text = FORMATTING.sub("", text).strip()
+            if text:
+                form = "* <b>%s</b> %s" if action else "<b>%s</b>: %s"
+                self.to_telegram(args[0].lower(), form % (html.escape(nick), html.escape(text)))
+
+    async def run(self):
+        await asyncio.gather(self.telegram_sender(), self.telegram_reader(), self.irc_loop())
+
+
+async def main():
+    await Bridge(os.environ).run()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        asyncio.run(main())
+    except KeyError as e:
+        raise SystemExit("Не задана переменная окружения %s" % e)
+    except KeyboardInterrupt:
+        pass
