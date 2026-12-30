@@ -57,7 +57,7 @@ class Bridge:
         self.host = env.get("IRC_HOST", "nexus.hybridirc.com")
         self.port = int(env.get("IRC_PORT", "6697"))
         self.tls = env.get("IRC_TLS", "1") != "0"
-        self.nick = self.base_nick = env.get("IRC_NICK", "aradod")
+        self.nick = self.base_nick = env.get("IRC_NICK", "SirhimusTheFourth")
         self.account = self.base_nick         # логин SASL не меняется вместе с ником
         self.wanted_nick = None
         self.password = env.get("IRC_SASL_PASSWORD", "")

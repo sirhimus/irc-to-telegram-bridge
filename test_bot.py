@@ -36,7 +36,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     w.write(f":{nick}!u@h JOIN :{a[0]}\r\n".encode())
         self.srv = await asyncio.start_server(irc, "127.0.0.1", 0)
         self.b = bot.Bridge({"IRC_HOST": "127.0.0.1", "IRC_PORT": self.srv.sockets[0].getsockname()[1],
-            "IRC_TLS": "0", "IRC_CHANNELS": "#a|K1|Ориг,#a_co-op|K2|Кооп", "TELEGRAM_TOKEN": "t",
+            "IRC_TLS": "0", "IRC_NICK": "aradod", "IRC_CHANNELS": "#a|K1|Ориг,#a_co-op|K2|Кооп", "TELEGRAM_TOKEN": "t",
             "TELEGRAM_OWNER_ID": "7", "TELEGRAM_API": f"http://127.0.0.1:{self.http.server_port}"})
         self.task = asyncio.create_task(self.b.run())
         await self.until(lambda: len(self.b.joined) == 2)
