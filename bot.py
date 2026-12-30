@@ -14,6 +14,7 @@ from collections import OrderedDict, deque
 
 log = logging.getLogger("bridge")
 FORMATTING = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6})?|[\x00-\x02\x05-\x1f\x7f]")
+NICK_OK = re.compile(r"[A-Za-z\[\]\\`_^{|}][A-Za-z0-9\[\]\\`_^{|}-]{0,29}")
 JOIN_ERRORS = {"403", "405", "471", "473", "474", "475", "476", "477", "489"}
 
 
@@ -57,6 +58,8 @@ class Bridge:
         self.port = int(env.get("IRC_PORT", "6697"))
         self.tls = env.get("IRC_TLS", "1") != "0"
         self.nick = self.base_nick = env.get("IRC_NICK", "aradod")
+        self.account = self.base_nick         # логин SASL не меняется вместе с ником
+        self.wanted_nick = None
         self.password = env.get("IRC_SASL_PASSWORD", "")
         self.channels = parse_channels(env["IRC_CHANNELS"])
         if not self.channels:
@@ -177,9 +180,23 @@ class Bridge:
                 rows.append("/%d %s %s%s" % (i, "🟢" if name.lower() in self.joined else "🔴", label,
                                              "  ← пишем сюда" if name == self.current else ""))
             rows.append("Ответ на сообщение уходит в его канал.")
+            rows.append("/nick НовыйНик - сменить ник")
             return say("\n".join(rows))
+        if command == "/nick":
+            new = text.split()[1:]
+            if len(new) != 1 or not NICK_OK.fullmatch(new[0]):
+                return say("Пример: /nick aradod. Латиница, цифры и _-[]{}|^`, до 30 знаков, "
+                           "первой не может быть цифра или дефис.")
+            if not self.joined:
+                return say("⚠️ Нет связи с IRC, ник не сменён.")
+            self.wanted_nick = new[0]
+            try:
+                await self.send("NICK " + new[0])
+            except OSError:
+                say("⚠️ Связь оборвалась, ник не сменён.")
+            return
         if text.startswith("/"):
-            return say("Не знаю такой команды. Есть /status и /1, /2…")
+            return say("Не знаю такой команды. Есть /status, /nick и /1, /2…")
         target = self.origins.get(msg.get("reply_to_message", {}).get("message_id"), self.current)
         if target.lower() not in self.joined:
             return say("⚠️ Не отправлено: нет связи с каналом " + self.labels[target.lower()])
@@ -254,7 +271,7 @@ class Bridge:
         elif cmd == "CAP" and len(args) > 1:
             await self.send("AUTHENTICATE PLAIN" if args[1] == "ACK" else "CAP END")
         elif cmd == "AUTHENTICATE":
-            token = "\0%s\0%s" % (self.base_nick, self.password)
+            token = "\0%s\0%s" % (self.account, self.password)
             await self.send("AUTHENTICATE " + base64.b64encode(token.encode()).decode())
         elif cmd in ("903", "904", "905", "906", "908"):
             if cmd != "903":
@@ -263,6 +280,9 @@ class Bridge:
         elif cmd == "433" and args[0] == "*":
             self.nick += "_"
             await self.send("NICK " + self.nick)
+        elif cmd in ("432", "433", "437", "438", "447") and args[0] != "*":
+            self.wanted_nick = None
+            self.to_telegram(None, "⚠️ Ник не сменён: " + html.escape(args[-1]))
         elif cmd == "432":
             raise ValueError("сервер не принимает ник " + self.nick)
         elif cmd == "001":
@@ -271,6 +291,10 @@ class Bridge:
                 await self.join(name, key)
         elif cmd == "NICK" and me:
             self.nick = args[0]
+            if self.wanted_nick and self.nick.lower() == self.wanted_nick.lower():
+                self.base_nick = self.nick    # с ним же и переподключаемся
+            self.wanted_nick = None
+            self.to_telegram(None, "Теперь ник: " + html.escape(self.nick))
         elif cmd == "JOIN" and me:
             channel = args[0].lower()
             if channel in self.labels:

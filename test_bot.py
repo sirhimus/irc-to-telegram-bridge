@@ -28,7 +28,9 @@ class Test(unittest.IsolatedAsyncioTestCase):
             while raw := await r.readline():
                 l = raw.decode().strip(); self.irc.append(l); c, *a = l.split()
                 if c == "NICK":
-                    if a[0] == "aradod": w.write(b":s 433 * aradod :in use\r\n")
+                    if nick and a[0] == "taken": w.write(f":s 433 {nick} taken :Nickname in use\r\n".encode())
+                    elif nick: w.write(f":{nick}!u@h NICK :{a[0]}\r\n".encode()); nick = a[0]
+                    elif a[0] == "aradod": w.write(b":s 433 * aradod :in use\r\n")
                     else: nick = a[0]; w.write(f":s 001 {nick} :hi\r\n".encode())
                 if c == "JOIN":
                     w.write(f":{nick}!u@h JOIN :{a[0]}\r\n".encode())
@@ -74,6 +76,17 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.conns[0].close()
         await self.until(lambda: len(self.conns) == 2 and len(self.b.joined) == 2)
         await self.until(lambda: self.got("🔴") and len(self.got("🟢")) >= 1)
+
+    async def test_nick(self):
+        self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
+        await self.until(lambda: self.got("Ник не сменён"))
+        self.assertEqual(self.b.nick, "aradod_")
+        self.assertFalse([x for x in self.irc if x in ("NICK bad", "NICK 1x")])
+        self.tg("/nick Stalker")
+        await self.until(lambda: self.got("Теперь ник: Stalker"))
+        self.conns[0].close()
+        await self.until(lambda: len(self.conns) == 2 and len(self.b.joined) == 2)
+        self.assertEqual(self.b.nick, "Stalker")
 
     def test_split(self):
         s = "слово " * 300
