@@ -122,6 +122,25 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.topic("/unbind", 66)
         await self.until(lambda: not self.b.topics)
 
+    async def test_presence(self):
+        lines = [":s 353 aradod_ = #a :aradod_ @Cromch +Оля", ":s 353 aradod_ = #a_co-op :aradod_ Оля",
+                 ":Вася!u@h JOIN #a", ":Вася!u@h PART #a :пока", ":Оля!u@h QUIT :Ping timeout",
+                 ":Cromch!u@h NICK :Crom", ":Crom!u@h KICK #a Петя :флуд", ":Crom!u@h QUIT",
+                 ":Чужой!u@h QUIT :x", ":Чужой!u@h JOIN #other"]
+        self.conns[0].write(("\r\n".join(lines) + "\r\n").encode())
+        await self.until(lambda: self.got("Выход: Crom"))
+        text = "\n".join(m["text"] for m in self.sent)
+        for s in ("🟢 Вход: Вася", "Выход: Вася (пока)", "Cromch теперь Crom", "Кик: Петя (флуд)"):
+            self.assertEqual(text.count(s), 1, s)
+        self.assertEqual(text.count("Выход: Оля (Ping timeout)"), 2)
+        self.assertNotIn("Чужой", text); self.assertNotIn("Вход: aradod_", text)
+        n = self.got("Вход: Вася")[0]
+        self.assertTrue(self.sent[n - 1]["disable_notification"])
+        self.tg("всем привет", reply_to_message={"message_id": n})
+        self.conns[0].write(":Вася!u@h PRIVMSG #a :громко\r\n".encode())
+        await self.until(lambda: self.got("громко") and "PRIVMSG #a :всем привет" in self.irc)
+        self.assertNotIn("disable_notification", self.sent[self.got("громко")[0] - 1])
+
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
         await self.until(lambda: self.got("Ник не сменён"))

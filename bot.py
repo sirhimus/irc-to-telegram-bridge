@@ -82,6 +82,7 @@ class Bridge:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("Не прочитал %s: %s", self.state_file, e)
         self.joined = set()
+        self.members = {}                     # канал -> ники в нём (нужно для QUIT и NICK)
         self.writer = None
         self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML, куда)
         self.wake = asyncio.Event()
@@ -135,6 +136,8 @@ class Bridge:
     async def deliver(self, source, text, chat, thread=None):
         delay = 2
         extra = {"message_thread_id": thread} if thread else {}
+        if source and not source[1]:
+            extra["disable_notification"] = True      # входы и выходы - без звука
         while True:
             try:
                 r = await self.call("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
@@ -280,6 +283,7 @@ class Bridge:
                 self.writer.close()
             self.writer = None
             self.joined.clear()
+            self.members.clear()
             log.warning("IRC отключён: %s", reason)
             if not self.reported_down:
                 self.reported_down = True
@@ -312,6 +316,38 @@ class Bridge:
                 return
             pinged = False
             await self.on_irc(*parse_line(raw.decode(errors="replace").rstrip("\r\n")))
+
+    def event(self, channel, text, reason=""):
+        reason = FORMATTING.sub("", reason).strip()
+        self.to_telegram((channel, None), "<i>%s</i>" % html.escape(
+            text + (" (%s)" % reason[:200] if reason else "")))
+
+    def on_presence(self, nick, cmd, args):
+        """Входы, выходы, кики и смены ника других людей."""
+        low = nick.lower()
+        if cmd in ("QUIT", "NICK"):
+            for channel, people in self.members.items():
+                if low in people:
+                    people.discard(low)
+                    if cmd == "QUIT":
+                        self.event(channel, "🔴 Выход: " + nick, args[-1] if args else "")
+                    else:
+                        people.add(args[0].lower())
+                        self.event(channel, "✏️ %s теперь %s" % (nick, args[0]))
+            return
+        channel = args[0].lower()
+        if channel not in self.labels:
+            return
+        people = self.members.setdefault(channel, set())
+        if cmd == "JOIN":
+            people.add(low)
+            self.event(channel, "🟢 Вход: " + nick)
+        elif cmd == "PART":
+            people.discard(low)
+            self.event(channel, "🔴 Выход: " + nick, args[1] if len(args) > 1 else "")
+        else:
+            people.discard(args[1].lower())
+            self.event(channel, "🔴 Кик: " + args[1], args[2] if len(args) > 2 else "")
 
     async def join(self, name, key):
         await self.send(("JOIN %s %s" % (name, key)).strip())
@@ -351,6 +387,7 @@ class Bridge:
             channel = args[0].lower()
             if channel in self.labels:
                 self.joined.add(channel)
+                self.members[channel] = set()
                 log.info("Вошёл в %s как %s", channel, self.nick)
                 if len(self.joined) == len(self.labels):
                     self.reported_down = False
@@ -361,8 +398,14 @@ class Bridge:
         elif cmd == "KICK" and args[1].lower() == self.nick.lower():
             channel = args[0].lower()
             self.joined.discard(channel)
+            self.members.pop(channel, None)
             self.to_telegram(None, "⚠️ Кикнули из %s: %s. Сам обратно не захожу до перезапуска."
                              % (html.escape(channel), html.escape(args[-1])))
+        elif cmd == "353" and len(args) > 3 and args[2].lower() in self.members:
+            self.members[args[2].lower()].update(
+                n.lstrip("~&@%+!").lower() for n in args[3].split())
+        elif cmd in ("JOIN", "PART", "KICK", "QUIT", "NICK") and not me:
+            self.on_presence(nick, cmd, args)
         elif cmd == "ERROR":
             raise ConnectionError(" ".join(args))
         elif cmd == "PRIVMSG" and len(args) > 1 and args[0].lower() in self.labels:
