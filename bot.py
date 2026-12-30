@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 log = logging.getLogger("bridge")
 FORMATTING = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6})?|[\x00-\x02\x05-\x1f\x7f]")
 NICK_OK = re.compile(r"[A-Za-z\[\]\\`_^{|}][A-Za-z0-9\[\]\\`_^{|}-]{0,29}")
+MEDIA = ("photo", "sticker", "video", "voice", "document", "animation", "audio", "video_note")
 JOIN_ERRORS = {"403", "405", "471", "473", "474", "475", "476", "477", "489"}
 
 
@@ -69,11 +70,22 @@ class Bridge:
         self.api = "%s/bot%s/" % (env.get("TELEGRAM_API", "https://api.telegram.org"),
                                   env["TELEGRAM_TOKEN"].strip())
         self.current = self.channels[0][0]
+        self.state_file = env.get("STATE_FILE") or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "bridge_state.json")
+        self.topics = {}                      # канал -> (id группы, id темы или None)
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                saved = json.load(f)["topics"]
+            self.topics = {c: tuple(d) for c, d in saved.items() if c in self.labels}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("Не прочитал %s: %s", self.state_file, e)
         self.joined = set()
         self.writer = None
-        self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML)
+        self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML, куда)
         self.wake = asyncio.Event()
-        self.origins = OrderedDict()          # id сообщения Telegram -> (канал, ник)
+        self.origins = OrderedDict()          # (чат, id сообщения Telegram) -> (канал, ник)
         self.irc_lock = asyncio.Lock()
         self.reported_down = False
 
@@ -94,8 +106,8 @@ class Bridge:
         return await asyncio.get_running_loop().run_in_executor(
             None, self._call, method, params, http_timeout)
 
-    def to_telegram(self, source, text):
-        self.outbox.append((source, text))
+    def to_telegram(self, source, text, dest=None):
+        self.outbox.append((source, text, dest))
         self.wake.set()
 
     async def telegram_sender(self):
@@ -109,32 +121,36 @@ class Bridge:
                 self.outbox.clear()
                 continue
             # склеиваем только подряд идущее от одного автора, чтобы реплай знал, кого тегать
-            source, text = self.outbox.popleft()
-            while self.outbox and self.outbox[0][0] == source \
+            source, text, dest = self.outbox.popleft()
+            while self.outbox and (self.outbox[0][0], self.outbox[0][2]) == (source, dest) \
                     and len(text) + len(self.outbox[0][1]) < 3500:
                 text += "\n" + self.outbox.popleft()[1]
+            topic = self.topics.get(source[0]) if source else dest
+            if topic and await self.deliver(source, text, *topic):
+                continue
             if source:
                 text = "📻 <i>%s</i>\n%s" % (html.escape(self.labels[source[0]]), text)
-            await self.deliver(source, text)
+            await self.deliver(source, text, self.owner)   # личка: по умолчанию и если тема недоступна
 
-    async def deliver(self, source, text):
+    async def deliver(self, source, text, chat, thread=None):
         delay = 2
+        extra = {"message_thread_id": thread} if thread else {}
         while True:
             try:
-                r = await self.call("sendMessage", chat_id=self.owner, text=text, parse_mode="HTML",
-                                    link_preview_options={"is_disabled": True})
+                r = await self.call("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+                                    link_preview_options={"is_disabled": True}, **extra)
             except (OSError, ValueError) as e:
                 r = {"ok": False, "error_code": 500, "description": type(e).__name__}
             if r.get("ok"):
                 if source:
-                    self.origins[r["result"]["message_id"]] = source
+                    self.origins[chat, r["result"]["message_id"]] = source
                     if len(self.origins) > 5000:
                         self.origins.popitem(last=False)
-                return
+                return True
             code = r.get("error_code", 500)
             log.warning("Telegram: %s %s", code, r.get("description", ""))
             if code != 429 and code < 500:
-                return
+                return False
             await asyncio.sleep(r.get("parameters", {}).get("retry_after", delay))
             delay = min(delay * 2, 60)
 
@@ -157,21 +173,51 @@ class Bridge:
                 except Exception:
                     log.exception("Ошибка обработки сообщения Telegram")
 
+    def bind(self, channel, dest):
+        """Привязывает канал к теме; channel=None - отвязывает тему."""
+        self.topics = {c: d for c, d in self.topics.items() if d != dest and c != channel}
+        if channel:
+            self.topics[channel] = dest
+        try:
+            with open(self.state_file, "w", encoding="utf-8") as f:
+                json.dump({"topics": self.topics}, f)
+            return ""
+        except OSError as e:
+            log.warning("Не записал %s: %s", self.state_file, e)
+            return " ⚠️ Не смог сохранить, после перезапуска забуду."
+
     async def on_telegram(self, msg):
         chat = msg.get("chat", {})
         user = msg.get("from", {}).get("id")
-        if chat.get("type") != "private":
+        private = chat.get("type") == "private"
+        if not private and (not self.owner or user != self.owner):
             return
+        dest = None if private else (
+            chat["id"], msg.get("message_thread_id") if msg.get("is_topic_message") else None)
+        bound = next((c for c, d in self.topics.items() if d == dest), None)
         text = msg.get("text", "")
         if user != self.owner:
             if not self.owner and text.startswith(("/start", "/id")):
                 await self.call("sendMessage", chat_id=chat["id"],
                                 text="Ваш TELEGRAM_OWNER_ID: %s" % user)
             return
-        say = lambda t: self.to_telegram(None, html.escape(t))
-        if not text:
-            return say("⚠️ Пересылаю только текст.")
-        command = text.split()[0].lower()
+        say = lambda t: self.to_telegram(None, html.escape(t), dest)
+        if not text.strip():
+            if (private or bound) and any(k in msg for k in MEDIA):
+                say("⚠️ Пересылаю только текст.")
+            return
+        command = text.split()[0].lower().partition("@")[0] or "@"
+        if command in ("/bind", "/unbind"):
+            if private:
+                return say("Эта команда для темы в группе.")
+            if command == "/unbind":
+                return say("Тема отвязана, канал снова приходит в личку." + self.bind(None, dest))
+            number = (text.split() + [""])[1]
+            if number not in [str(i + 1) for i in range(len(self.channels))]:
+                return say("Пример: /bind 1. Каналы: " + ", ".join(
+                    "%d - %s" % (i, c[2]) for i, c in enumerate(self.channels, 1)))
+            name = self.channels[int(number) - 1][0].lower()
+            return say("Готово, здесь теперь: " + self.labels[name] + self.bind(name, dest))
         if command[1:].isdigit() and command[0] == "/" and 1 <= int(command[1:]) <= len(self.channels):
             self.current = self.channels[int(command[1:]) - 1][0]
             return say("Теперь пишем в: " + self.labels[self.current.lower()])
@@ -196,10 +242,12 @@ class Bridge:
             except OSError:
                 say("⚠️ Связь оборвалась, ник не сменён.")
             return
+        if not private and not bound:
+            return
         if text.startswith("/"):
-            return say("Не знаю такой команды. Есть /status, /nick и /1, /2…")
-        target, author = self.origins.get(msg.get("reply_to_message", {}).get("message_id"),
-                                          (self.current, None))
+            return say("Не знаю такой команды. Есть /status, /nick, /bind, /unbind и /1, /2…")
+        target, author = self.origins.get((chat["id"], msg.get("reply_to_message", {}).get("message_id")),
+                                          (bound or self.current, None))
         if author:
             text = "@%s %s" % (author, text.lstrip())
         if target.lower() not in self.joined:

@@ -1,4 +1,4 @@
-import asyncio, json, threading, time, unittest
+import asyncio, json, os, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bot
 
@@ -17,7 +17,9 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     res = [u for u in t.updates if u["update_id"] >= p["offset"]]
                 else:
                     t.sent.append(p); res = {"message_id": len(t.sent)}
-                b = json.dumps({"ok": True, "result": res}).encode()
+                ok = p.get("message_thread_id") != 66     # тема 66 "удалена"
+                b = json.dumps({"ok": True, "result": res} if ok else
+                               {"ok": False, "error_code": 400, "description": "thread not found"}).encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(b)))
                 self.end_headers(); self.wfile.write(b)
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -35,9 +37,11 @@ class Test(unittest.IsolatedAsyncioTestCase):
                 if c == "JOIN":
                     w.write(f":{nick}!u@h JOIN :{a[0]}\r\n".encode())
         self.srv = await asyncio.start_server(irc, "127.0.0.1", 0)
-        self.b = bot.Bridge({"IRC_HOST": "127.0.0.1", "IRC_PORT": self.srv.sockets[0].getsockname()[1],
+        self.dir = tempfile.TemporaryDirectory(); self.addCleanup(self.dir.cleanup)
+        self.env = {"STATE_FILE": os.path.join(self.dir.name, "s.json"), "IRC_HOST": "127.0.0.1", "IRC_PORT": self.srv.sockets[0].getsockname()[1],
             "IRC_TLS": "0", "IRC_NICK": "aradod", "IRC_CHANNELS": "#a|K1|Ориг,#a_co-op|K2|Кооп", "TELEGRAM_TOKEN": "t",
-            "TELEGRAM_OWNER_ID": "7", "TELEGRAM_API": f"http://127.0.0.1:{self.http.server_port}"})
+            "TELEGRAM_OWNER_ID": "7", "TELEGRAM_API": f"http://127.0.0.1:{self.http.server_port}"}
+        self.b = bot.Bridge(self.env)
         self.task = asyncio.create_task(self.b.run())
         await self.until(lambda: len(self.b.joined) == 2)
 
@@ -86,6 +90,37 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.tg("ку", reply_to_message={"message_id": self.got("три")[0]})
         await self.until(lambda: "PRIVMSG #a :@Оля ку" in self.irc)
         self.assertIn("PRIVMSG #a :@Cromch привет", self.irc)
+
+    def topic(self, text, thread, user=7, **kw):
+        extra = {"message_thread_id": thread, "is_topic_message": True} if thread else {}
+        self.updates.append({"update_id": len(self.updates) + 1, "message":
+            {"chat": {"id": -5, "type": "supergroup"}, "from": {"id": user}, "text": text, **extra, **kw}})
+
+    async def test_topics(self):
+        self.topic("болтовня", 10); self.topic("/bind 1", 10, user=8)
+        self.topic("/bind 1", 10); self.topic("/bind@my_bot 2", 20)
+        await self.until(lambda: self.got("Готово, здесь теперь: Кооп"))
+        self.assertEqual(self.b.topics, {"#a": (-5, 10), "#a_co-op": (-5, 20)})
+        self.assertEqual(bot.Bridge(self.env).topics, self.b.topics)
+        self.conns[0].write(":Cromch!u@h PRIVMSG #a :один\r\n:Оля!u@h PRIVMSG #a_co-op :два\r\n".encode())
+        await self.until(lambda: self.got("два"))
+        for text, thread in (("один", 10), ("два", 20)):
+            m = self.sent[self.got(text)[0] - 1]
+            self.assertEqual((m["chat_id"], m["message_thread_id"]), (-5, thread))
+            self.assertNotIn("📻", m["text"])
+        self.topic("чужой", 20, user=8)
+        self.topic("просто", 20, reply_to_message={"message_id": 20})
+        self.topic("реплай", 10, reply_to_message={"message_id": self.got("один")[0]})
+        await self.until(lambda: "PRIVMSG #a :@Cromch реплай" in self.irc)
+        self.assertIn("PRIVMSG #a_co-op :просто", self.irc)
+        self.assertFalse([x for x in self.irc if "болтовня" in x or "чужой" in x])
+
+    async def test_topic_deleted(self):
+        self.b.bind("#a", (-5, 66))
+        self.conns[0].write(":Cromch!u@h PRIVMSG #a :важное\r\n".encode())
+        await self.until(lambda: [m for m in self.sent if "важное" in m["text"] and m["chat_id"] == 7])
+        self.topic("/unbind", 66)
+        await self.until(lambda: not self.b.topics)
 
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
