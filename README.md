@@ -1,5 +1,7 @@
 # IRC ↔ Telegram, личный мост
 
+**[Подробная установка на Android через Termux](TERMUX.md)**
+
 Запуск: задать переменные из `.env.example` и выполнить `python bot.py` (или собрать `Dockerfile`).
 
 1. Создайте бота в @BotFather, токен впишите в `TELEGRAM_TOKEN` на хостинге.
