@@ -6,7 +6,7 @@ import bot
 class Test(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.sent, self.updates, self.irc, self.conns = [], [], [], []
-        self.forum, self.no_rights = [], False
+        self.forum, self.no_rights, self.other = [], False, []
         t = self
 
         class H(BaseHTTPRequestHandler):
@@ -20,11 +20,13 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     if "ForumTopic" in self.path:
                         t.forum.append((self.path.rsplit("/", 1)[1], p["name"]))
                         res = {"message_thread_id": 100 + len(t.forum)}
-                    else:
+                    elif self.path.endswith("/sendMessage"):
                         t.sent.append(p); res = {"message_id": len(t.sent)}
-                ok = p.get("message_thread_id") != 66 and not ("createForum" in self.path and t.no_rights)
+                    else:
+                        t.other.append((self.path.rsplit("/", 1)[1], p)); res = True
+                ok = p.get("message_thread_id") != 66 and p.get("message_id") != 999 and not ("createForum" in self.path and t.no_rights)
                 b = json.dumps({"ok": True, "result": res} if ok else
-                               {"ok": False, "error_code": 400, "description": "thread not found"}).encode()
+                               {"ok": False, "error_code": 400, "description": "message to edit not found" if p.get("message_id") else "thread not found"}).encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(b)))
                 self.end_headers(); self.wfile.write(b)
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -43,7 +45,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     w.write(f":{nick}!u@h JOIN :{a[0]}\r\n".encode())
         self.srv = await asyncio.start_server(irc, "127.0.0.1", 0)
         self.dir = tempfile.TemporaryDirectory(); self.addCleanup(self.dir.cleanup)
-        self.env = {"STATE_FILE": os.path.join(self.dir.name, "s.json"), "IRC_HOST": "127.0.0.1", "IRC_PORT": self.srv.sockets[0].getsockname()[1],
+        self.env = {"PANEL_SECONDS": "0.2", "STATE_FILE": os.path.join(self.dir.name, "s.json"), "IRC_HOST": "127.0.0.1", "IRC_PORT": self.srv.sockets[0].getsockname()[1],
             "IRC_TLS": "0", "IRC_NICK": "aradod", "IRC_CHANNELS": "#a|K1|Ориг,#a_co-op|K2|Кооп", "TELEGRAM_TOKEN": "t",
             "TELEGRAM_OWNER_ID": "7", "TELEGRAM_API": f"http://127.0.0.1:{self.http.server_port}"}
         self.b = bot.Bridge(self.env)
@@ -197,6 +199,27 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent[self.got("тайна")[0] - 1]["chat_id"], 7)
         self.tg("ок", reply_to_message={"message_id": self.got("тайна")[0]})
         await self.until(lambda: "PRIVMSG Cromch :ок" in self.irc)
+
+    def edits(self, s): return [p for m, p in self.other if m == "editMessageText" and s in p["text"]]
+
+    async def test_panel(self):
+        self.topic("/panel", 10); self.topic("/bind 1", 10); self.topic("/panel", 10)
+        await self.until(lambda: "#a" in self.b.panels and [m for m, _ in self.other if m == "pinChatMessage"])
+        await self.until(lambda: self.got("привязанной к каналу"))
+        first = self.b.panels["#a"]; m = self.sent[first[1] - 1]
+        self.assertEqual((m["chat_id"], m["message_thread_id"]), (-5, 10)); self.assertIn("📌 <b>Ориг</b>", m["text"])
+        self.assertEqual(bot.Bridge(self.env).panels, self.b.panels)
+        self.say_irc(":Cromch!u@h JOIN #a")
+        await self.until(lambda: self.edits("в сети 2:\nCromch, aradod_ (вы)"))
+        self.assertEqual(self.edits("Cromch")[0]["message_id"], first[1])
+        await asyncio.sleep(1)
+        self.assertEqual(len(self.edits("Cromch")), 1)       # без изменений не правим
+        self.topic("/panel", 10)
+        await self.until(lambda: self.b.panels["#a"] != first and "deleteMessage" in [m for m, _ in self.other])
+        self.conns[0].close()
+        await self.until(lambda: self.edits("Нет связи"))
+        self.b.panels["#a"] = (-5, 999)
+        await self.until(lambda: not self.b.panels)
 
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")

@@ -74,6 +74,8 @@ class Bridge:
             os.path.dirname(os.path.abspath(__file__)), "bridge_state.json")
         self.topics = {}                      # канал -> (id группы, id темы или None)
         self.dialogs = {}                     # ник строчными -> (ник, id группы, id темы)
+        self.panels = {}                      # канал -> (id группы, id закреплённого сообщения)
+        self.panel_every = float(env.get("PANEL_SECONDS", "15"))
         self.created = deque(maxlen=10)       # когда создавали темы для личек
         self.topic_warned = False
         self.tasks = set()
@@ -82,6 +84,7 @@ class Bridge:
                 saved = json.load(f)
             self.topics = {c: tuple(d) for c, d in saved["topics"].items() if c in self.labels}
             self.dialogs = {n: tuple(d) for n, d in saved.get("dialogs", {}).items()}
+            self.panels = {c: tuple(p) for c, p in saved.get("panels", {}).items() if c in self.topics}
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
@@ -252,16 +255,67 @@ class Bridge:
 
     def bind(self, channel, dest):
         """Привязывает канал к теме; channel=None - отвязывает тему."""
+        old = self.topics
         self.topics = {c: d for c, d in self.topics.items() if d != dest and c != channel}
         self.dialogs = {n: d for n, d in self.dialogs.items() if d[1:] != dest}
         if channel:
             self.topics[channel] = dest
+        self.panels = {c: p for c, p in self.panels.items() if self.topics.get(c) == old.get(c)}
         return self.save_state()
+
+    def panel_text(self, channel):
+        state = self.active(channel) if channel in self.joined else "🔴 Нет связи с каналом, переподключаюсь"
+        return "📌 <b>%s</b>\nНик: %s\n\n%s" % tuple(
+            html.escape(x) for x in (self.labels[channel], self.nick, state))
+
+    @staticmethod
+    def stamp(text):
+        return text + "\n\n<i>Обновлено в %s</i>" % time.strftime("%H:%M")
+
+    async def create_panel(self, channel):
+        """Присылает и закрепляет панель. Возвращает текст ошибки или пустую строку."""
+        chat, thread = self.topics[channel]
+        extra = {"message_thread_id": thread} if thread else {}
+        r = await self.request("sendMessage", chat_id=chat, text=self.stamp(self.panel_text(channel)),
+                               parse_mode="HTML", disable_notification=True, **extra)
+        if not r.get("ok"):
+            return "⚠️ Не смог создать панель: %s" % r.get("description")
+        old = self.panels.get(channel)
+        self.panels[channel] = (chat, r["result"]["message_id"])
+        note = self.save_state()
+        if old:
+            for method in ("unpinChatMessage", "deleteMessage"):
+                await self.request(method, chat_id=old[0], message_id=old[1])
+        r = await self.request("pinChatMessage", chat_id=chat, disable_notification=True,
+                               message_id=self.panels[channel][1])
+        if not r.get("ok"):
+            return ("⚠️ Панель работает, но закрепить не смог. Дайте боту право «Закрепление сообщений» "
+                    "и повторите /panel или закрепите сами." + note)
+        return note
+
+    async def panel_loop(self):
+        """Правит панели при изменениях и раз в 5 минут, чтобы было видно, что бот жив."""
+        shown = {}
+        while True:
+            await asyncio.sleep(self.panel_every)
+            for channel, panel in list(self.panels.items()):
+                text = self.panel_text(channel)
+                before = shown.get(panel)
+                if before and before[0] == text and time.monotonic() - before[1] < 300:
+                    continue
+                r = await self.request("editMessageText", chat_id=panel[0], message_id=panel[1],
+                                       text=self.stamp(text), parse_mode="HTML")
+                shown[panel] = (text, time.monotonic())
+                if not r.get("ok") and "to edit not found" in r.get("description", "") \
+                        and self.panels.get(channel) == panel:
+                    del self.panels[channel]              # панель удалили
+                    self.save_state()
 
     def save_state(self):
         try:
             with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump({"topics": self.topics, "dialogs": self.dialogs}, f, ensure_ascii=False)
+                json.dump({"topics": self.topics, "dialogs": self.dialogs, "panels": self.panels},
+                          f, ensure_ascii=False)
             return ""
         except OSError as e:
             log.warning("Не записал %s: %s", self.state_file, e)
@@ -303,6 +357,11 @@ class Bridge:
         if command[1:].isdigit() and command[0] == "/" and 1 <= int(command[1:]) <= len(self.channels):
             self.current = self.channels[int(command[1:]) - 1][0]
             return say("Теперь пишем в: " + self.labels[self.current.lower()])
+        if command == "/panel":
+            if not bound:
+                return say("Панель создаётся в теме, привязанной к каналу через /bind.")
+            error = await self.create_panel(bound)
+            return say(error) if error else None
         if command == "/active" and partner:
             return say("Это личная переписка с " + partner)
         if command == "/active":
@@ -319,6 +378,7 @@ class Bridge:
             rows.append("Ответ на сообщение уходит в его канал с @ником автора.")
             rows.append("/nick НовыйНик - сменить ник")
             rows.append("/active - кто в канале")
+            rows.append("/panel - закрепить в теме живую панель")
             return say("\n".join(rows))
         if command == "/nick":
             new = text.split()[1:]
@@ -336,7 +396,7 @@ class Bridge:
         if not private and not bound and not partner:
             return
         if text.startswith("/"):
-            return say("Не знаю такой команды. Есть /status, /active, /nick, /bind, /unbind и /1, /2…")
+            return say("Не знаю такой команды. Есть /status, /active, /panel, /nick, /bind, /unbind и /1, /2…")
         target, author = self.origins.get((chat["id"], msg.get("reply_to_message", {}).get("message_id")),
                                           (bound or self.current, None))
         if partner or (author and target not in self.labels):
@@ -521,7 +581,8 @@ class Bridge:
                 self.to_telegram((place, nick), form % (html.escape(nick), html.escape(text)))
 
     async def run(self):
-        await asyncio.gather(self.telegram_sender(), self.telegram_reader(), self.irc_loop())
+        await asyncio.gather(self.telegram_sender(), self.telegram_reader(), self.irc_loop(),
+                             self.panel_loop())
 
 
 async def main():
