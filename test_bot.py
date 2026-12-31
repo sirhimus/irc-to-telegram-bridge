@@ -141,6 +141,20 @@ class Test(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.got("громко") and "PRIVMSG #a :всем привет" in self.irc)
         self.assertNotIn("disable_notification", self.sent[self.got("громко")[0] - 1])
 
+    async def test_active(self):
+        self.b.bind("#a", (-5, 10))
+        lines = [":s 353 aradod_ = #a :aradod_ @Cromch +Оля Zed", ":s 353 aradod_ = #a :Bob",
+                 ":s 353 aradod_ = #a_co-op :aradod_ Solo", ":Вася!u@h JOIN #a", ":Zed!u@h QUIT :x",
+                 ":Оля!u@h NICK :Olga", ":Bob!u@h PART #a"]
+        self.conns[0].write(("\r\n".join(lines) + "\r\n").encode())
+        await self.until(lambda: "bob" not in self.b.members["#a"] and "olga" in self.b.members["#a"])
+        self.topic("/active@my_bot", 10); self.topic("/active", 30); self.tg("/active")
+        await self.until(lambda: self.got("Кооп, в сети 2:\nSolo, aradod_ (вы)"))
+        found = [self.sent[i - 1] for i in self.got("Ориг, в сети 4:\nCromch, Olga, Вася, aradod_ (вы)")]
+        self.assertEqual([m.get("message_thread_id") for m in found], [10, None])
+        self.assertTrue(self.got("не привязана"))
+        self.assertFalse([x for x in self.irc if "active" in x])
+
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
         await self.until(lambda: self.got("Ник не сменён"))

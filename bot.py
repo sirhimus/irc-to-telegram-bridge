@@ -82,7 +82,7 @@ class Bridge:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("Не прочитал %s: %s", self.state_file, e)
         self.joined = set()
-        self.members = {}                     # канал -> ники в нём (нужно для QUIT и NICK)
+        self.members = {}                     # канал -> {ник строчными: ник}, без самого бота
         self.writer = None
         self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML, куда)
         self.wake = asyncio.Event()
@@ -176,6 +176,17 @@ class Bridge:
                 except Exception:
                     log.exception("Ошибка обработки сообщения Telegram")
 
+    def active(self, channel):
+        label = self.labels[channel]
+        if channel not in self.joined:
+            return "🔴 %s: нет связи с каналом" % label
+        people = sorted(self.members.get(channel, {}).values(), key=str.lower)
+        names = ", ".join(people)
+        if len(names) > 1500:
+            names = names[:1500].rsplit(", ", 1)[0] + "…"
+        return "👥 %s, в сети %d:\n%s" % (label, len(people) + 1, ", ".join(
+            filter(None, [names, self.nick + " (вы)"])))
+
     def bind(self, channel, dest):
         """Привязывает канал к теме; channel=None - отвязывает тему."""
         self.topics = {c: d for c, d in self.topics.items() if d != dest and c != channel}
@@ -224,6 +235,12 @@ class Bridge:
         if command[1:].isdigit() and command[0] == "/" and 1 <= int(command[1:]) <= len(self.channels):
             self.current = self.channels[int(command[1:]) - 1][0]
             return say("Теперь пишем в: " + self.labels[self.current.lower()])
+        if command == "/active":
+            if not private and not bound:
+                return say("Тема не привязана к каналу. Сначала /bind 1 или /bind 2.")
+            for channel in [bound] if bound else self.labels:
+                say(self.active(channel))
+            return
         if command in ("/start", "/help", "/status"):
             rows = ["Ник: %s" % self.nick]
             for i, (name, _, label) in enumerate(self.channels, 1):
@@ -231,6 +248,7 @@ class Bridge:
                                              "  ← пишем сюда" if name == self.current else ""))
             rows.append("Ответ на сообщение уходит в его канал с @ником автора.")
             rows.append("/nick НовыйНик - сменить ник")
+            rows.append("/active - кто в канале")
             return say("\n".join(rows))
         if command == "/nick":
             new = text.split()[1:]
@@ -248,7 +266,7 @@ class Bridge:
         if not private and not bound:
             return
         if text.startswith("/"):
-            return say("Не знаю такой команды. Есть /status, /nick, /bind, /unbind и /1, /2…")
+            return say("Не знаю такой команды. Есть /status, /active, /nick, /bind, /unbind и /1, /2…")
         target, author = self.origins.get((chat["id"], msg.get("reply_to_message", {}).get("message_id")),
                                           (bound or self.current, None))
         if author:
@@ -328,25 +346,25 @@ class Bridge:
         if cmd in ("QUIT", "NICK"):
             for channel, people in self.members.items():
                 if low in people:
-                    people.discard(low)
+                    del people[low]
                     if cmd == "QUIT":
                         self.event(channel, "🔴 Выход: " + nick, args[-1] if args else "")
                     else:
-                        people.add(args[0].lower())
+                        people[args[0].lower()] = args[0]
                         self.event(channel, "✏️ %s теперь %s" % (nick, args[0]))
             return
         channel = args[0].lower()
         if channel not in self.labels:
             return
-        people = self.members.setdefault(channel, set())
+        people = self.members.setdefault(channel, {})
         if cmd == "JOIN":
-            people.add(low)
+            people[low] = nick
             self.event(channel, "🟢 Вход: " + nick)
         elif cmd == "PART":
-            people.discard(low)
+            people.pop(low, None)
             self.event(channel, "🔴 Выход: " + nick, args[1] if len(args) > 1 else "")
         else:
-            people.discard(args[1].lower())
+            people.pop(args[1].lower(), None)
             self.event(channel, "🔴 Кик: " + args[1], args[2] if len(args) > 2 else "")
 
     async def join(self, name, key):
@@ -387,7 +405,7 @@ class Bridge:
             channel = args[0].lower()
             if channel in self.labels:
                 self.joined.add(channel)
-                self.members[channel] = set()
+                self.members[channel] = {}
                 log.info("Вошёл в %s как %s", channel, self.nick)
                 if len(self.joined) == len(self.labels):
                     self.reported_down = False
@@ -402,8 +420,9 @@ class Bridge:
             self.to_telegram(None, "⚠️ Кикнули из %s: %s. Сам обратно не захожу до перезапуска."
                              % (html.escape(channel), html.escape(args[-1])))
         elif cmd == "353" and len(args) > 3 and args[2].lower() in self.members:
-            self.members[args[2].lower()].update(
-                n.lstrip("~&@%+!").lower() for n in args[3].split())
+            for name in (n.lstrip("~&@%+!") for n in args[3].split()):
+                if name.lower() != self.nick.lower():
+                    self.members[args[2].lower()][name.lower()] = name
         elif cmd in ("JOIN", "PART", "KICK", "QUIT", "NICK") and not me:
             self.on_presence(nick, cmd, args)
         elif cmd == "ERROR":
