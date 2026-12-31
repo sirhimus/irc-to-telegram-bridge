@@ -159,8 +159,8 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.conns[0].write(("\r\n".join(lines) + "\r\n").encode())
         await self.until(lambda: "bob" not in self.b.members["#a"] and "olga" in self.b.members["#a"])
         self.topic("/active@my_bot", 10); self.topic("/active", 30); self.tg("/active")
-        await self.until(lambda: self.got("Кооп, в сети 2:\nSolo\naradod_ (вы)"))
-        found = [self.sent[i - 1] for i in self.got("Ориг, в сети 4:\nCromch\nOlga\nВася\naradod_ (вы)")]
+        await self.until(lambda: self.got("Кооп, в сети 2:\n\nSolo\n\naradod_ (вы)"))
+        found = [self.sent[i - 1] for i in self.got("Ориг, в сети 4:\n\nCromch\n\nOlga\n\nВася\n\naradod_ (вы)")]
         self.assertEqual([m.get("message_thread_id") for m in found], [10, None])
         self.assertTrue(self.got("не привязана"))
         self.assertFalse([x for x in self.irc if "active" in x])

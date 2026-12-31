@@ -251,10 +251,10 @@ class Bridge:
         if channel not in self.joined:
             return "🔴 %s: нет связи с каналом" % label
         people = sorted(self.members.get(channel, {}).values(), key=str.lower)
-        names = "\n".join(people)
+        names = "\n\n".join(people)
         if len(names) > 1500:
-            names = names[:1500].rsplit("\n", 1)[0] + "\n…"
-        return "👥 %s, в сети %d:\n%s" % (label, len(people) + 1, "\n".join(
+            names = names[:1500].rsplit("\n\n", 1)[0] + "\n\n…"
+        return "👥 %s, в сети %d:\n\n%s" % (label, len(people) + 1, "\n\n".join(
             filter(None, [names, self.nick + " (вы)"])))
 
     def bind(self, channel, dest):
