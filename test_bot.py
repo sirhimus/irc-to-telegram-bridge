@@ -6,6 +6,7 @@ import bot
 class Test(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.sent, self.updates, self.irc, self.conns = [], [], [], []
+        self.forum, self.no_rights = [], False
         t = self
 
         class H(BaseHTTPRequestHandler):
@@ -16,8 +17,12 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     time.sleep(.05)
                     res = [u for u in t.updates if u["update_id"] >= p["offset"]]
                 else:
-                    t.sent.append(p); res = {"message_id": len(t.sent)}
-                ok = p.get("message_thread_id") != 66     # тема 66 "удалена"
+                    if "ForumTopic" in self.path:
+                        t.forum.append((self.path.rsplit("/", 1)[1], p["name"]))
+                        res = {"message_thread_id": 100 + len(t.forum)}
+                    else:
+                        t.sent.append(p); res = {"message_id": len(t.sent)}
+                ok = p.get("message_thread_id") != 66 and not ("createForum" in self.path and t.no_rights)
                 b = json.dumps({"ok": True, "result": res} if ok else
                                {"ok": False, "error_code": 400, "description": "thread not found"}).encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(b)))
@@ -154,6 +159,44 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.get("message_thread_id") for m in found], [10, None])
         self.assertTrue(self.got("не привязана"))
         self.assertFalse([x for x in self.irc if "active" in x])
+
+    def say_irc(self, *lines):
+        self.conns[0].write(("\r\n".join(lines) + "\r\n").encode())
+
+    async def test_dialog(self):
+        self.b.bind("#a", (-5, 10))
+        self.say_irc(":Cromch!u@h PRIVMSG aradod_ :\x01VERSION\x01", ":Cromch!u@h PRIVMSG aradod_ :тайна",
+                     ":Оля!u@h PRIVMSG aradod_ :секрет", ":Cromch!u@h PRIVMSG aradod_ :ещё")
+        await self.until(lambda: self.got("ещё"))
+        self.assertEqual(self.forum, [("createForumTopic", "Cromch"), ("createForumTopic", "Оля")])
+        where = [(self.sent[self.got(s)[0] - 1]["chat_id"], self.sent[self.got(s)[0] - 1]["message_thread_id"])
+                 for s in ("тайна", "ещё", "секрет")]
+        self.assertEqual(where, [(-5, 101), (-5, 101), (-5, 102)])
+        self.assertEqual(bot.Bridge(self.env).dialogs, self.b.dialogs)
+        self.topic("чужой", 101, user=8)
+        self.topic("ответ", 101, reply_to_message={"message_id": self.got("тайна")[0]})
+        await self.until(lambda: "PRIVMSG Cromch :ответ" in self.irc)
+        self.say_irc(":Cromch!u@h NICK :Crom", ":s 401 aradod_ Crom :No such nick")
+        await self.until(lambda: ("editForumTopic", "Crom") in self.forum and self.got("No such nick"))
+        self.assertEqual(self.sent[self.got("No such nick")[0] - 1]["message_thread_id"], 101)
+        self.topic("снова", 101)
+        await self.until(lambda: "PRIVMSG Crom :снова" in self.irc)
+        self.assertFalse([x for x in self.irc if "чужой" in x])
+
+    async def test_dialog_recreated(self):
+        self.b.bind("#a", (-5, 10)); self.b.dialogs["cromch"] = ("Cromch", -5, 66)
+        self.say_irc(":Cromch!u@h PRIVMSG aradod_ :тайна")
+        await self.until(lambda: self.b.dialogs["cromch"][2] == 101 and
+                         [m for m in self.sent if "тайна" in m["text"] and m.get("message_thread_id") == 101])
+
+    async def test_dialog_fallback(self):
+        self.b.bind("#a", (-5, 10)); self.no_rights = True
+        self.say_irc(":Cromch!u@h PRIVMSG aradod_ :тайна", ":Оля!u@h PRIVMSG aradod_ :секрет")
+        await self.until(lambda: self.got("секрет") and self.got("Управление темами"))
+        self.assertEqual(len(self.got("Управление темами")), 1)
+        self.assertEqual(self.sent[self.got("тайна")[0] - 1]["chat_id"], 7)
+        self.tg("ок", reply_to_message={"message_id": self.got("тайна")[0]})
+        await self.until(lambda: "PRIVMSG Cromch :ок" in self.irc)
 
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
