@@ -91,6 +91,10 @@ class Bridge:
             log.warning("Не прочитал %s: %s", self.state_file, e)
         self.joined = set()
         self.members = {}                     # канал -> {ник строчными: ник}, без самого бота
+        self.away = {}                        # ник строчными -> причина ("" - неизвестна)
+        self.away_notify = False              # сервер сам сообщает о смене away
+        self.whois_queue = deque(maxlen=200)  # у кого спросить причину away
+        self.whois_sent = set()
         self.writer = None
         self.outbox = deque(maxlen=2000)      # ((канал, ник) или None, готовый HTML, куда)
         self.wake = asyncio.Event()
@@ -264,9 +268,22 @@ class Bridge:
         return self.save_state()
 
     def panel_text(self, channel):
-        state = self.active(channel) if channel in self.joined else "🔴 Нет связи с каналом, переподключаюсь"
-        return "📌 <b>%s</b>\nНик: %s\n\n%s" % tuple(
-            html.escape(x) for x in (self.labels[channel], self.nick, state))
+        head = "📌 <b>%s</b>\nНик: %s\n\n" % (html.escape(self.labels[channel]), html.escape(self.nick))
+        if channel not in self.joined:
+            return head + "🔴 Нет связи с каналом, переподключаюсь"
+        people = sorted(self.members.get(channel, {}).items())
+        rows, size = ["👥 В сети %d:" % (len(people) + 1), html.escape(self.nick) + " (вы)"], 0
+        for i, (low, nick) in enumerate(people):
+            row = html.escape(nick)
+            if low in self.away:
+                reason = self.away[low]
+                row += "\n<i>Away%s</i>" % (": " + html.escape(reason) if reason else "")
+            size += len(row) + 1
+            if size > 3500:                   # лимит сообщения Telegram - 4096
+                rows.append("…и ещё %d" % (len(people) - i))
+                break
+            rows.append(row)
+        return head + "\n".join(rows)
 
     @staticmethod
     def stamp(text):
@@ -436,6 +453,9 @@ class Bridge:
             self.writer = None
             self.joined.clear()
             self.members.clear()
+            self.away.clear()
+            self.whois_queue.clear()
+            self.whois_sent.clear()
             log.warning("IRC отключён: %s", reason)
             if not self.reported_down:
                 self.reported_down = True
@@ -450,8 +470,8 @@ class Bridge:
         reader, self.writer = await asyncio.wait_for(
             asyncio.open_connection(self.host, self.port, ssl=context), 30)
         self.nick = self.base_nick
-        if self.password:
-            await self.send("CAP REQ :sasl")
+        self.away_notify = False
+        await self.send("CAP REQ :away-notify")
         await self.send("NICK " + self.nick)
         await self.send("USER %s 0 * :%s" % (self.base_nick, self.base_nick))
         pinged = False
@@ -474,9 +494,38 @@ class Bridge:
         self.to_telegram((channel, None), "<i>%s</i>" % html.escape(
             text + (" (%s)" % reason[:200] if reason else "")))
 
+    def set_away(self, nick, reason):
+        """reason=None или пустой AWAY - вернулся."""
+        if reason is None:
+            self.away.pop(nick.lower(), None)
+        else:
+            self.away[nick.lower()] = " ".join(FORMATTING.sub("", reason).split())[:100]
+
+    async def away_loop(self):
+        """Узнаёт причины away, а если сервер не шлёт изменения сам - опрашивает его."""
+        polled = time.monotonic()
+        while True:
+            await asyncio.sleep(2)            # не чаще запроса в 2 секунды, чтобы не выкинули за флуд
+            try:
+                if self.whois_queue:
+                    nick = self.whois_queue.popleft()
+                    if self.away.get(nick.lower()) == "":
+                        self.whois_sent.add(nick.lower())
+                        await self.send("WHOIS " + nick)
+                elif not self.away_notify and time.monotonic() - polled > 120:
+                    polled = time.monotonic()
+                    for channel in list(self.joined):
+                        await self.send("WHO " + channel)
+            except OSError:
+                pass
+
     def on_presence(self, nick, cmd, args):
         """Входы, выходы, кики и смены ника других людей."""
         low = nick.lower()
+        if cmd == "QUIT":
+            self.away.pop(low, None)
+        elif cmd == "NICK" and low in self.away:
+            self.away[args[0].lower()] = self.away.pop(low)
         if cmd in ("QUIT", "NICK"):
             for channel, people in self.members.items():
                 if low in people:
@@ -500,6 +549,9 @@ class Bridge:
         else:
             people.pop(args[1].lower(), None)
             self.event(channel, "🔴 Кик: " + args[1], args[2] if len(args) > 2 else "")
+        gone = args[1].lower() if cmd == "KICK" else low
+        if cmd != "JOIN" and not any(gone in p for p in self.members.values()):
+            self.away.pop(gone, None)         # больше не видим этого человека
 
     async def join(self, name, key):
         await self.send(("JOIN %s %s" % (name, key)).strip())
@@ -508,8 +560,13 @@ class Bridge:
         me = nick.lower() == self.nick.lower()
         if cmd == "PING":
             await self.send("PONG :" + (args[-1] if args else ""))
-        elif cmd == "CAP" and len(args) > 1:
-            await self.send("AUTHENTICATE PLAIN" if args[1] == "ACK" else "CAP END")
+        elif cmd == "CAP" and len(args) > 2 and args[1] in ("ACK", "NAK"):
+            accepted = args[1] == "ACK"
+            if "away-notify" in args[2]:
+                self.away_notify = accepted
+                await self.send("CAP REQ :sasl" if self.password else "CAP END")
+            else:
+                await self.send("AUTHENTICATE PLAIN" if accepted else "CAP END")
         elif cmd == "AUTHENTICATE":
             token = "\0%s\0%s" % (self.account, self.password)
             await self.send("AUTHENTICATE " + base64.b64encode(token.encode()).decode())
@@ -540,6 +597,7 @@ class Bridge:
             if channel in self.labels:
                 self.joined.add(channel)
                 self.members[channel] = {}
+                await self.send("WHO " + channel)
                 log.info("Вошёл в %s как %s", channel, self.nick)
                 if len(self.joined) == len(self.labels):
                     self.reported_down = False
@@ -557,6 +615,20 @@ class Bridge:
             for name in (n.lstrip("~&@%+!") for n in args[3].split()):
                 if name.lower() != self.nick.lower():
                     self.members[args[2].lower()][name.lower()] = name
+        elif cmd == "AWAY" and not me:
+            self.set_away(nick, args[0] if args else None)
+        elif cmd == "352" and len(args) > 6 and args[5].lower() != self.nick.lower():
+            if not args[6].startswith("G"):
+                self.set_away(args[5], None)
+            elif args[5].lower() not in self.away:
+                self.set_away(args[5], "")
+                self.whois_queue.append(args[5])
+        elif cmd == "301" and len(args) > 2:
+            self.set_away(args[1], args[2])
+        elif cmd == "318" and len(args) > 1:
+            self.whois_sent.discard(args[1].lower())
+        elif cmd == "401" and len(args) > 1 and args[1].lower() in self.whois_sent:
+            self.whois_sent.discard(args[1].lower())      # вышел раньше, чем мы спросили
         elif cmd in ("401", "486", "531", "716") and len(args) > 2:
             dialog = self.dialogs.get(args[1].lower())
             self.to_telegram(None, "⚠️ Не доставлено, %s: %s" % (
@@ -582,7 +654,7 @@ class Bridge:
 
     async def run(self):
         await asyncio.gather(self.telegram_sender(), self.telegram_reader(), self.irc_loop(),
-                             self.panel_loop())
+                             self.panel_loop(), self.away_loop())
 
 
 async def main():

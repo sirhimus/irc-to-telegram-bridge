@@ -6,6 +6,7 @@ import bot
 class Test(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.sent, self.updates, self.irc, self.conns = [], [], [], []
+        self.cap, self.whois = "ACK", {}
         self.forum, self.no_rights, self.other = [], False, []
         t = self
 
@@ -41,6 +42,8 @@ class Test(unittest.IsolatedAsyncioTestCase):
                     elif nick: w.write(f":{nick}!u@h NICK :{a[0]}\r\n".encode()); nick = a[0]
                     elif a[0] == "aradod": w.write(b":s 433 * aradod :in use\r\n")
                     else: nick = a[0]; w.write(f":s 001 {nick} :hi\r\n".encode())
+                if c == "CAP" and a[0] == "REQ": w.write(f":s CAP * {self.cap} {a[1]}\r\n".encode())
+                if c == "WHOIS": w.write((self.whois.get(a[0], f":s 401 {nick} {a[0]} :No such nick") + "\r\n").encode())
                 if c == "JOIN":
                     w.write(f":{nick}!u@h JOIN :{a[0]}\r\n".encode())
         self.srv = await asyncio.start_server(irc, "127.0.0.1", 0)
@@ -188,7 +191,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
     async def test_dialog_recreated(self):
         self.b.bind("#a", (-5, 10)); self.b.dialogs["cromch"] = ("Cromch", -5, 66)
         self.say_irc(":Cromch!u@h PRIVMSG aradod_ :тайна")
-        await self.until(lambda: self.b.dialogs["cromch"][2] == 101 and
+        await self.until(lambda: self.b.dialogs.get("cromch", (0, 0, 0))[2] == 101 and
                          [m for m in self.sent if "тайна" in m["text"] and m.get("message_thread_id") == 101])
 
     async def test_dialog_fallback(self):
@@ -210,7 +213,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((m["chat_id"], m["message_thread_id"]), (-5, 10)); self.assertIn("📌 <b>Ориг</b>", m["text"])
         self.assertEqual(bot.Bridge(self.env).panels, self.b.panels)
         self.say_irc(":Cromch!u@h JOIN #a")
-        await self.until(lambda: self.edits("в сети 2:\nCromch, aradod_ (вы)"))
+        await self.until(lambda: self.edits("В сети 2:\naradod_ (вы)\nCromch\n"))
         self.assertEqual(self.edits("Cromch")[0]["message_id"], first[1])
         await asyncio.sleep(1)
         self.assertEqual(len(self.edits("Cromch")), 1)       # без изменений не правим
@@ -220,6 +223,33 @@ class Test(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.edits("Нет связи"))
         self.b.panels["#a"] = (-5, 999)
         await self.until(lambda: not self.b.panels)
+
+    async def test_away(self):
+        self.assertIn("CAP END", self.irc); self.assertIn("WHO #a", self.irc); self.assertTrue(self.b.away_notify)
+        self.whois["Feanor"] = ":s 301 aradod_ Feanor :ем <борщ>\r\n:s 318 aradod_ Feanor :End"
+        self.b.bind("#a", (-5, 10)); self.topic("/panel", 10)
+        who = ":s 352 aradod_ #a u h s %s %s :0 x"
+        self.say_irc(":s 353 aradod_ = #a :aradod_ ChanServ Feanor Ghost Namsy", who % ("Feanor", "G"),
+                     who % ("Ghost", "G@"), who % ("Namsy", "H"), who % ("aradod_", "G"))
+        await self.until(lambda: self.edits("ChanServ\nFeanor\n<i>Away: ем &lt;борщ&gt;</i>\nGhost\n<i>Away</i>\nNamsy\n"))
+        await self.until(lambda: "WHOIS Ghost" in self.irc and not self.b.whois_sent)
+        self.say_irc(":Feanor!u@h AWAY", ":Namsy!u@h AWAY :сплю", ":Namsy!u@h NICK :Nam", ":Ghost!u@h PART #a")
+        await self.until(lambda: self.edits("ChanServ\nFeanor\nNam\n<i>Away: сплю</i>\n"))
+        self.assertEqual(self.b.away, {"nam": "сплю"})
+        await asyncio.sleep(1.2)
+        self.assertFalse(self.got("Не доставлено"))          # ошибка WHOIS не показывается
+        self.say_irc(":Nam!u@h QUIT :x")
+        await self.until(lambda: not self.b.away)
+
+    async def test_sasl(self):
+        out = []
+
+        async def send(line): out.append(line)
+        self.b.send, self.b.password = send, "pw"
+        for args in (["*", "NAK", "away-notify"], ["*", "ACK", "sasl"], ["*", "NAK", "sasl"], ["x", "NEW", "foo"]):
+            await self.b.on_irc("s", "CAP", args)
+        self.assertEqual([x for x in out if not x.startswith("WHO")], ["CAP REQ :sasl", "AUTHENTICATE PLAIN", "CAP END"])
+        self.assertFalse(self.b.away_notify)
 
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
