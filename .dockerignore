@@ -1,3 +1,4 @@
 .env
 .git
 bridge_state.json
+bridge_state.json.lock

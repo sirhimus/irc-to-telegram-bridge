@@ -7,10 +7,16 @@ import logging
 import os
 import re
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict, deque
+
+try:
+    import fcntl
+except ImportError:                           # Windows
+    fcntl = None
 
 log = logging.getLogger("bridge")
 FORMATTING = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6})?|[\x00-\x02\x05-\x1f\x7f]")
@@ -379,6 +385,8 @@ class Bridge:
         if command[1:].isdigit() and command[0] == "/" and 1 <= int(command[1:]) <= len(self.channels):
             self.current = self.channels[int(command[1:]) - 1][0]
             return say("Теперь пишем в: " + self.labels[self.current.lower()])
+        if command == "/msg":
+            return say(await self.start_dialog(text))
         if command == "/panel":
             if not bound:
                 return say("Панель создаётся в теме, привязанной к каналу через /bind.")
@@ -400,6 +408,7 @@ class Bridge:
             rows.append("Ответ на сообщение уходит в его канал с @ником автора.")
             rows.append("/nick НовыйНик - сменить ник")
             rows.append("/active - кто в канале")
+            rows.append("/msg Ник текст - написать в личку")
             rows.append("/panel - закрепить в теме живую панель")
             return say("\n".join(rows))
         if command == "/nick":
@@ -418,7 +427,7 @@ class Bridge:
         if not private and not bound and not partner:
             return
         if text.startswith("/"):
-            return say("Не знаю такой команды. Есть /status, /active, /panel, /nick, /bind, /unbind и /1, /2…")
+            return say("Не знаю такой команды. Есть /status, /active, /panel, /msg, /nick, /bind, /unbind и /1, /2…")
         target, author = self.origins.get((chat["id"], msg.get("reply_to_message", {}).get("message_id")),
                                           (bound or self.current, None))
         if partner or (author and target not in self.labels):
@@ -429,12 +438,36 @@ class Bridge:
             text = "@%s %s" % (author, text.lstrip())
         if target.lower() in self.labels and target.lower() not in self.joined:
             return say("⚠️ Не отправлено: нет связи с каналом " + self.labels[target.lower()])
+        if not await self.send_text(target, text):
+            say("⚠️ Связь оборвалась, сообщение могло не дойти.")
+
+    async def send_text(self, target, text):
         try:
             for chunk in split_text(text):
                 await self.send("PRIVMSG %s :%s" % (target, chunk))
                 await asyncio.sleep(0.7)      # защита от кика за флуд
+            return True
         except OSError:
-            say("⚠️ Связь оборвалась, сообщение могло не дойти.")
+            return False
+
+    async def start_dialog(self, text):
+        """/msg ник текст. Возвращает ответ для владельца."""
+        parts = text.split(None, 2)
+        if len(parts) < 3 or not NICK_OK.fullmatch(parts[1]):
+            return "Пример: /msg Cromch привет"
+        nick, body = parts[1:]
+        low = nick.lower()
+        if not self.joined:
+            return "⚠️ Не отправлено: нет связи с IRC."
+        seen = next((p[low] for p in self.members.values() if low in p), None)
+        nick = seen or nick
+        if not await self.send_text(nick, body):
+            return "⚠️ Связь оборвалась, сообщение могло не дойти."
+        # если ника не видно в каналах, тему не создаём: возможно, в нём опечатка
+        if (seen or low in self.dialogs) and await self.deliver_dialog(
+                (low, nick), "<b>%s</b> (вы): %s" % (html.escape(self.nick), html.escape(body))):
+            return "Отправлено, переписка в теме «%s»." % nick
+        return "Отправлено: %s. Ответ придёт отдельным сообщением." % nick
 
     # ---------- IRC ----------
     async def send(self, line):
@@ -666,15 +699,44 @@ class Bridge:
                              self.panel_loop(), self.away_loop())
 
 
+def single_copy(path):
+    """Две копии мешали бы друг другу. Блокировка снимается сама, когда процесс завершится."""
+    if not fcntl:
+        return None
+    try:
+        lock = open(path, "w")
+    except OSError:
+        return None                           # каталог только для чтения
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Бот уже запущен, вторая копия не нужна.", file=sys.stderr)
+        sys.exit(3)
+    except OSError:
+        pass                                  # файловая система не умеет блокировки
+    return lock
+
+
 async def main():
-    await Bridge(os.environ).run()
+    try:
+        bridge = Bridge(os.environ)
+    except KeyError as e:
+        print("Не задана переменная окружения %s" % e, file=sys.stderr)
+        sys.exit(2)
+    except ValueError as e:
+        print("Ошибка в настройках: %s" % e, file=sys.stderr)
+        sys.exit(2)
+    lock = single_copy(bridge.state_file + ".lock")
+    try:
+        await bridge.run()
+    finally:
+        if lock:
+            lock.close()
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         asyncio.run(main())
-    except KeyError as e:
-        raise SystemExit("Не задана переменная окружения %s" % e)
     except KeyboardInterrupt:
         pass

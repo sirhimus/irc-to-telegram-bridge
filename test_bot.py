@@ -264,6 +264,19 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x for x in out if not x.startswith("WHO")], ["CAP REQ :sasl", "AUTHENTICATE PLAIN", "CAP END"])
         self.assertFalse(self.b.away_notify)
 
+    async def test_msg(self):
+        self.b.bind("#a", (-5, 10)); self.say_irc(":s 353 aradod_ = #a :aradod_ Cromch")
+        await self.until(lambda: self.b.members["#a"])
+        self.tg("/msg Cromch"); self.tg("/msg #a спам"); self.tg("/msg cromch привет <всем>")
+        await self.until(lambda: self.got("переписка в теме «Cromch»"))
+        self.assertIn("PRIVMSG Cromch :привет <всем>", self.irc); self.assertEqual(len(self.got("Пример: /msg")), 1)
+        copy = self.sent[self.got("(вы): привет &lt;всем&gt;")[0] - 1]
+        self.assertEqual((copy["chat_id"], copy["message_thread_id"]), (-5, 101))
+        self.topic("/msg Опечатка ку", 77); self.topic("/msg Nobody ку", 77)
+        await self.until(lambda: self.got("Отправлено: Nobody"))
+        self.assertIn("PRIVMSG Nobody :ку", self.irc)
+        self.assertEqual(self.forum, [("createForumTopic", "Cromch")])
+
     async def test_nick(self):
         self.tg("/nick bad nick"); self.tg("/nick 1x"); self.tg("/nick taken")
         await self.until(lambda: self.got("Ник не сменён"))
