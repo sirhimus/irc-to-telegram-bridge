@@ -272,18 +272,23 @@ class Bridge:
         if channel not in self.joined:
             return head + "🔴 Нет связи с каналом, переподключаюсь"
         people = sorted(self.members.get(channel, {}).items())
-        rows, size = ["👥 В сети %d:" % (len(people) + 1), "<b>%s</b> (вы)" % html.escape(self.nick)], 0
-        for i, (low, nick) in enumerate(people):
+        blocks = ["👥 В сети %d" % (len(people) + 1)]
+        plain = ["💬 Без статуса:", "<b>%s</b> (вы)" % html.escape(self.nick)]
+        size = hidden = 0
+        for low, nick in people:
             row = "<b>%s</b>" % html.escape(nick)
             if low in self.away:
                 reason = self.away[low]
-                row += "\n<i>Away%s</i>" % (": " + html.escape(reason) if reason else "")
-            size += len(row) + 1
-            if size > 3500:                   # лимит сообщения Telegram - 4096
-                rows.append("…и ещё %d" % (len(people) - i))
-                break
-            rows.append(row)
-        return head + "\n".join(rows)
+                row = "🎮 %s\n<i>Away%s</i>" % (row, ": " + html.escape(reason) if reason else "")
+            size += len(row) + 2
+            if size > 3400:                   # лимит сообщения Telegram - 4096
+                hidden += 1
+            else:
+                (blocks if low in self.away else plain).append(row)
+        blocks.append("\n".join(plain))
+        if hidden:
+            blocks.append("…и ещё %d" % hidden)
+        return head + "\n\n".join(blocks)
 
     @staticmethod
     def stamp(text):
