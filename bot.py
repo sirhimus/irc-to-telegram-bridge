@@ -272,9 +272,9 @@ class Bridge:
         if channel not in self.joined:
             return head + "🔴 Нет связи с каналом, переподключаюсь"
         people = sorted(self.members.get(channel, {}).items())
-        rows, size = ["👥 В сети %d:" % (len(people) + 1), html.escape(self.nick) + " (вы)"], 0
+        rows, size = ["👥 В сети %d:" % (len(people) + 1), "<b>%s</b> (вы)" % html.escape(self.nick)], 0
         for i, (low, nick) in enumerate(people):
-            row = html.escape(nick)
+            row = "<b>%s</b>" % html.escape(nick)
             if low in self.away:
                 reason = self.away[low]
                 row += "\n<i>Away%s</i>" % (": " + html.escape(reason) if reason else "")
@@ -499,7 +499,7 @@ class Bridge:
         if reason is None:
             self.away.pop(nick.lower(), None)
         else:
-            self.away[nick.lower()] = " ".join(FORMATTING.sub("", reason).split())[:100]
+            self.away[nick.lower()] = " ".join(FORMATTING.sub("", reason).split())[:300]
 
     async def away_loop(self):
         """Узнаёт причины away, а если сервер не шлёт изменения сам - опрашивает его."""
@@ -509,7 +509,7 @@ class Bridge:
             try:
                 if self.whois_queue:
                     nick = self.whois_queue.popleft()
-                    if self.away.get(nick.lower()) == "":
+                    if nick.lower() in self.away:
                         self.whois_sent.add(nick.lower())
                         await self.send("WHOIS " + nick)
                 elif not self.away_notify and time.monotonic() - polled > 120:
@@ -620,9 +620,13 @@ class Bridge:
         elif cmd == "352" and len(args) > 6 and args[5].lower() != self.nick.lower():
             if not args[6].startswith("G"):
                 self.set_away(args[5], None)
-            elif args[5].lower() not in self.away:
-                self.set_away(args[5], "")
-                self.whois_queue.append(args[5])
+            else:
+                known = args[5].lower() in self.away
+                if not known:
+                    self.set_away(args[5], "")
+                # в away бывает меняющаяся статистика: без away-notify переспрашиваем и известных
+                if (not known or not self.away_notify) and args[5] not in self.whois_queue:
+                    self.whois_queue.append(args[5])
         elif cmd == "301" and len(args) > 2:
             self.set_away(args[1], args[2])
         elif cmd == "318" and len(args) > 1:

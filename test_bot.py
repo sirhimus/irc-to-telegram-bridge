@@ -213,7 +213,7 @@ class Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((m["chat_id"], m["message_thread_id"]), (-5, 10)); self.assertIn("📌 <b>Ориг</b>", m["text"])
         self.assertEqual(bot.Bridge(self.env).panels, self.b.panels)
         self.say_irc(":Cromch!u@h JOIN #a")
-        await self.until(lambda: self.edits("В сети 2:\naradod_ (вы)\nCromch\n"))
+        await self.until(lambda: self.edits("В сети 2:\n<b>aradod_</b> (вы)\n<b>Cromch</b>\n"))
         self.assertEqual(self.edits("Cromch")[0]["message_id"], first[1])
         await asyncio.sleep(1)
         self.assertEqual(len(self.edits("Cromch")), 1)       # без изменений не правим
@@ -231,15 +231,22 @@ class Test(unittest.IsolatedAsyncioTestCase):
         who = ":s 352 aradod_ #a u h s %s %s :0 x"
         self.say_irc(":s 353 aradod_ = #a :aradod_ ChanServ Feanor Ghost Namsy", who % ("Feanor", "G"),
                      who % ("Ghost", "G@"), who % ("Namsy", "H"), who % ("aradod_", "G"))
-        await self.until(lambda: self.edits("ChanServ\nFeanor\n<i>Away: ем &lt;борщ&gt;</i>\nGhost\n<i>Away</i>\nNamsy\n"))
+        await self.until(lambda: self.edits("<b>ChanServ</b>\n<b>Feanor</b>\n<i>Away: ем &lt;борщ&gt;</i>\n<b>Ghost</b>\n<i>Away</i>\n<b>Namsy</b>\n"))
         await self.until(lambda: "WHOIS Ghost" in self.irc and not self.b.whois_sent)
         self.say_irc(":Feanor!u@h AWAY", ":Namsy!u@h AWAY :сплю", ":Namsy!u@h NICK :Nam", ":Ghost!u@h PART #a")
-        await self.until(lambda: self.edits("ChanServ\nFeanor\nNam\n<i>Away: сплю</i>\n"))
+        await self.until(lambda: self.edits("<b>ChanServ</b>\n<b>Feanor</b>\n<b>Nam</b>\n<i>Away: сплю</i>\n"))
         self.assertEqual(self.b.away, {"nam": "сплю"})
         await asyncio.sleep(1.2)
         self.assertFalse(self.got("Не доставлено"))          # ошибка WHOIS не показывается
         self.say_irc(":Nam!u@h QUIT :x")
         await self.until(lambda: not self.b.away)
+
+    async def test_away_refresh(self):
+        self.b.away_notify = False
+        for stat in ("убийств 1", "убийств 2 " + "я" * 150):
+            self.whois["Feanor"] = ":s 301 aradod_ Feanor :%s\r\n:s 318 aradod_ Feanor :End" % stat
+            self.say_irc(":s 352 aradod_ #a u h s Feanor G :0 x")
+            await self.until(lambda: self.b.away.get("feanor") == stat)
 
     async def test_sasl(self):
         out = []
